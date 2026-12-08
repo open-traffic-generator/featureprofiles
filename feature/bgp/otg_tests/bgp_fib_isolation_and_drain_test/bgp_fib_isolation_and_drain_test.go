@@ -70,6 +70,8 @@ const (
 	vrfCE2 = "ce2"
 	rdCE1  = "64500:100"
 	rdCE2  = "64500:200"
+	rtCE1  = "64500:100"
+	rtCE2  = "64500:200"
 
 	ce1V4Prefix = "198.51.100.0"
 	ce1V6Prefix = "2001:db8:100::"
@@ -164,6 +166,7 @@ var (
 type tenant struct {
 	vrf       string
 	rd        string
+	rt        string
 	routerID  string
 	ceAS      uint32
 	ceVLAN    uint16
@@ -185,13 +188,13 @@ func (tn *tenant) bgpPath() *netinstbgp.NetworkInstance_Protocol_BgpPath {
 func newTenants(t *testing.T, dut *ondatra.DUTDevice) (*tenant, *tenant) {
 	t.Helper()
 	ce1 := &tenant{
-		vrf: vrfCE1, rd: rdCE1, routerID: dutCE1.IPv4, ceAS: ce1AS, ceVLAN: ce1VLAN,
+		vrf: vrfCE1, rd: rdCE1, rt: rtCE1, routerID: dutCE1.IPv4, ceAS: ce1AS, ceVLAN: ce1VLAN,
 		dutCE: &dutCE1, ateCE: &ateCE1, dutRR: &dutRR1, ateRR: &ateRR1,
 		cePort: dut.Port(t, "port1").Name(), rrPort: dut.Port(t, "port3").Name(),
 		ceV4: ce1V4Prefix, ceV6: ce1V6Prefix, corePfxV6: rr1V6Prefix,
 	}
 	ce2 := &tenant{
-		vrf: vrfCE2, rd: rdCE2, routerID: dutCE2.IPv4, ceAS: ce2AS, ceVLAN: ce2VLAN,
+		vrf: vrfCE2, rd: rdCE2, rt: rtCE2, routerID: dutCE2.IPv4, ceAS: ce2AS, ceVLAN: ce2VLAN,
 		dutCE: &dutCE2, ateCE: &ateCE2, dutRR: &dutRR2, ateRR: &ateRR2,
 		cePort: dut.Port(t, "port2").Name(), rrPort: dut.Port(t, "port4").Name(),
 		ceV4: ce2V4Prefix, ceV6: ce2V6Prefix, corePfxV6: rr2V6Prefix,
@@ -259,7 +262,11 @@ func buildNetworkInstance(dut *ondatra.DUTDevice, tn *tenant) *oc.NetworkInstanc
 	ni.Type = oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_L3VRF
 	ni.Description = ygot.String("Tenant " + tn.vrf)
 	ni.RouteDistinguisher = ygot.String(tn.rd)
-	// TODO: Configure the per-VRF Route Targets once an OC path is available.
+	if !deviations.NetworkInstanceImportExportPolicyOCUnsupported(dut) {
+		iep := ni.GetOrCreateInterInstancePolicies().GetOrCreateImportExportPolicy()
+		iep.SetImportRouteTarget([]oc.NetworkInstance_InterInstancePolicies_ImportExportPolicy_ImportRouteTarget_Union{oc.UnionString(tn.rt)})
+		iep.SetExportRouteTarget([]oc.NetworkInstance_InterInstancePolicies_ImportExportPolicy_ExportRouteTarget_Union{oc.UnionString(tn.rt)})
+	}
 
 	for _, ref := range []struct {
 		name string
@@ -370,6 +377,23 @@ func configureInstallMap(t *testing.T, dut *ondatra.DUTDevice, tenants ...*tenan
 	helpers.GnmiCLIConfig(t, dut, cfg.String())
 }
 
+// configureRouteTargetsCLI sets the tenant VRF route targets on platforms without
+// OC import-export-policy support.
+// TODO: Verify the CLI syntax on the target platform.
+func configureRouteTargetsCLI(t *testing.T, dut *ondatra.DUTDevice, tenants ...*tenant) {
+	t.Helper()
+	var cfg strings.Builder
+	fmt.Fprintf(&cfg, "router bgp %d\n", dutAS)
+	for _, tn := range tenants {
+		fmt.Fprintf(&cfg, "vrf %s\n", tn.vrf)
+		for _, af := range []string{"vpn-ipv4", "vpn-ipv6"} {
+			fmt.Fprintf(&cfg, "route-target import %s %s\nroute-target export %s %s\n", af, tn.rt, af, tn.rt)
+		}
+		cfg.WriteString("exit\n")
+	}
+	helpers.GnmiCLIConfig(t, dut, cfg.String())
+}
+
 // removeInstallMap deletes the route-map and prefix-lists of configureInstallMap.
 func removeInstallMap(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
@@ -429,6 +453,9 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, tenants ...*tenant) {
 	sb.Set(t, dut)
 	if deviations.BgpInstallMapCLIRequired(dut) {
 		configureInstallMap(t, dut, tenants...)
+	}
+	if deviations.NetworkInstanceImportExportPolicyOCUnsupported(dut) {
+		configureRouteTargetsCLI(t, dut, tenants...)
 	}
 }
 
@@ -577,6 +604,7 @@ func setupEnvironment(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevi
 	for _, tn := range []*tenant{ce1, ce2} {
 		for _, addr := range []string{tn.ateCE.IPv4, tn.ateRR.IPv6} {
 			if err := verifyBGPEstablished(t, dut, tn, addr); err != nil {
+				logDebugCLI(t, dut, "after setup failure", ce1, ce2)
 				t.Fatalf("Setup: %v", err)
 			}
 		}
@@ -840,6 +868,7 @@ func logDebugCLI(t *testing.T, dut *ondatra.DUTDevice, when string, tenants ...*
 		fmt.Sprintf("show route-map %s", installMapName),
 		fmt.Sprintf("show ip prefix-list %s", suppressPfxV4),
 		fmt.Sprintf("show ipv6 prefix-list %s", suppressPfxV6),
+		"show hardware counter drop",
 	}
 	for _, tn := range tenants {
 		cmds = append(cmds,
@@ -849,6 +878,7 @@ func logDebugCLI(t *testing.T, dut *ondatra.DUTDevice, when string, tenants ...*
 			"show ip route vrf "+tn.vrf,
 			"show ipv6 route vrf "+tn.vrf,
 			"show ipv6 neighbors vrf "+tn.vrf,
+			"show bgp neighbors "+tn.ateCE.IPv4+" ipv6 unicast advertised-routes vrf "+tn.vrf,
 			"show bgp neighbors "+tn.ateRR.IPv6+" ipv4 unicast advertised-routes vrf "+tn.vrf,
 			"show bgp neighbors "+tn.ateRR.IPv6+" ipv6 unicast advertised-routes vrf "+tn.vrf,
 			"show interfaces counters",

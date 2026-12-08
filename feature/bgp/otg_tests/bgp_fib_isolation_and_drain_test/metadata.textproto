@@ -15,5 +15,6 @@ platform_exceptions: {
     require_routed_subinterface_0: true
     bgp_adj_rib_oc_unsupported: true
     bgp_install_map_cli_required: true
+    network_instance_import_export_policy_oc_unsupported: true
   }
 }
